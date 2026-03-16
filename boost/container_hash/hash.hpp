@@ -127,7 +127,10 @@ namespace boost
         };
 #else
         template <typename T>
-        struct hash_base : std::unary_function<T, std::size_t> {};
+        struct hash_base {
+            typedef T argument_type;
+            typedef std::size_t result_type;
+        };
 #endif
 
         struct enable_hash_value { typedef std::size_t type; };
@@ -759,3 +762,4 @@ namespace boost
     && !defined(BOOST_FUNCTIONAL_HASH_EXTENSIONS_HPP)
 #include <boost/container_hash/extensions.hpp>
 #endif
+
