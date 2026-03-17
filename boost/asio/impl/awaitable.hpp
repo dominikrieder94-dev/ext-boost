@@ -2,7 +2,7 @@
 // impl/awaitable.hpp
 // ~~~~~~~~~~~~~~~~~~
 //
-// Copyright (c) 2003-2025 Christopher M. Kohlhoff (chris at kohlhoff dot com)
+// Copyright (c) 2003-2022 Christopher M. Kohlhoff (chris at kohlhoff dot com)
 //
 // Distributed under the Boost Software License, Version 1.0. (See accompanying
 // file LICENSE_1_0.txt or copy at http://www.boost.org/LICENSE_1_0.txt)
@@ -21,22 +21,14 @@
 #include <tuple>
 #include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/cancellation_state.hpp>
-#include <boost/asio/detail/memory.hpp>
 #include <boost/asio/detail/thread_context.hpp>
 #include <boost/asio/detail/thread_info_base.hpp>
 #include <boost/asio/detail/throw_error.hpp>
 #include <boost/asio/detail/type_traits.hpp>
-#include <boost/asio/disposition.hpp>
 #include <boost/asio/error.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/system/system_error.hpp>
 #include <boost/asio/this_coro.hpp>
-
-#if defined(BOOST_ASIO_ENABLE_HANDLER_TRACKING)
-# if defined(BOOST_ASIO_HAS_SOURCE_LOCATION)
-#  include <boost/asio/detail/source_location.hpp>
-# endif // defined(BOOST_ASIO_HAS_SOURCE_LOCATION)
-#endif // defined(BOOST_ASIO_ENABLE_HANDLER_TRACKING)
 
 #include <boost/asio/detail/push_options.hpp>
 
@@ -44,8 +36,7 @@ namespace boost {
 namespace asio {
 namespace detail {
 
-template <typename, typename, typename> class awaitable_async_op_handler;
-template <typename, typename, typename> class awaitable_async_op;
+struct awaitable_thread_has_context_switched {};
 
 // An awaitable_thread represents a thread-of-execution that is composed of one
 // or more "stack frames", with each frame represented by an awaitable_frame.
@@ -83,17 +74,8 @@ template <typename, typename, typename> class awaitable_async_op;
 //                                                 |                 |
 //                                                 +-----------------+
 
-class awaitable_launch_context
-{
-public:
-  BOOST_ASIO_DECL void launch(void (*pump_fn)(void*), void* arg);
-  BOOST_ASIO_DECL bool is_launching();
-};
-
-struct awaitable_thread_is_launching {};
-
 template <typename Executor>
-class awaitable_frame_base : public awaitable_launch_context
+class awaitable_frame_base
 {
 public:
 #if !defined(BOOST_ASIO_DISABLE_AWAITABLE_FRAME_RECYCLING)
@@ -146,15 +128,19 @@ public:
     return result{this};
   }
 
-  template <typename Disposition>
-  void set_disposition(Disposition&& d) noexcept
+  void set_except(std::exception_ptr e) noexcept
   {
-    pending_exception_ = (to_exception_ptr)(static_cast<Disposition&&>(d));
+    pending_exception_ = e;
+  }
+
+  void set_error(const boost::system::error_code& ec)
+  {
+    this->set_except(std::make_exception_ptr(boost::system::system_error(ec)));
   }
 
   void unhandled_exception()
   {
-    set_disposition(std::current_exception());
+    set_except(std::current_exception());
   }
 
   void rethrow_exception()
@@ -176,33 +162,8 @@ public:
   {
     if (attached_thread_->entry_point()->throw_if_cancelled_)
       if (!!attached_thread_->get_cancellation_state().cancelled())
-        throw_error(boost::asio::error::operation_aborted, "co_await");
+        do_throw_error(boost::asio::error::operation_aborted, "co_await");
     return a;
-  }
-
-  template <typename Op>
-  auto await_transform(Op&& op,
-      constraint_t<is_async_operation<Op>::value> = 0
-#if defined(BOOST_ASIO_ENABLE_HANDLER_TRACKING)
-# if defined(BOOST_ASIO_HAS_SOURCE_LOCATION)
-      , detail::source_location location = detail::source_location::current()
-# endif // defined(BOOST_ASIO_HAS_SOURCE_LOCATION)
-#endif // defined(BOOST_ASIO_ENABLE_HANDLER_TRACKING)
-    )
-  {
-    if (attached_thread_->entry_point()->throw_if_cancelled_)
-      if (!!attached_thread_->get_cancellation_state().cancelled())
-        throw_error(boost::asio::error::operation_aborted, "co_await");
-
-    return awaitable_async_op<
-      completion_signature_of_t<Op>, decay_t<Op>, Executor>{
-        std::forward<Op>(op), this
-#if defined(BOOST_ASIO_ENABLE_HANDLER_TRACKING)
-# if defined(BOOST_ASIO_HAS_SOURCE_LOCATION)
-        , location
-# endif // defined(BOOST_ASIO_HAS_SOURCE_LOCATION)
-#endif // defined(BOOST_ASIO_ENABLE_HANDLER_TRACKING)
-      };
   }
 
   // This await transformation obtains the associated executor of the thread of
@@ -304,11 +265,11 @@ public:
       auto await_resume()
       {
         return this_->attached_thread_->reset_cancellation_state(
-            static_cast<Filter&&>(filter_));
+            BOOST_ASIO_MOVE_CAST(Filter)(filter_));
       }
     };
 
-    return result{this, static_cast<Filter&&>(reset.filter)};
+    return result{this, BOOST_ASIO_MOVE_CAST(Filter)(reset.filter)};
   }
 
   // This await transformation resets the associated cancellation state.
@@ -335,14 +296,14 @@ public:
       auto await_resume()
       {
         return this_->attached_thread_->reset_cancellation_state(
-            static_cast<InFilter&&>(in_filter_),
-            static_cast<OutFilter&&>(out_filter_));
+            BOOST_ASIO_MOVE_CAST(InFilter)(in_filter_),
+            BOOST_ASIO_MOVE_CAST(OutFilter)(out_filter_));
       }
     };
 
     return result{this,
-        static_cast<InFilter&&>(reset.in_filter),
-        static_cast<OutFilter&&>(reset.out_filter)};
+        BOOST_ASIO_MOVE_CAST(InFilter)(reset.in_filter),
+        BOOST_ASIO_MOVE_CAST(OutFilter)(reset.out_filter)};
   }
 
   // This await transformation determines whether cancellation is propagated as
@@ -406,12 +367,12 @@ public:
   // race condition.
   template <typename Function>
   auto await_transform(Function f,
-      enable_if_t<
+      typename enable_if<
         is_convertible<
-          result_of_t<Function(awaitable_frame_base*)>,
+          typename result_of<Function(awaitable_frame_base*)>::type,
           awaitable_thread<Executor>*
         >::value
-      >* = nullptr)
+      >::type* = nullptr)
   {
     struct result
     {
@@ -425,12 +386,7 @@ public:
 
       void await_suspend(coroutine_handle<void>) noexcept
       {
-        this_->after_suspend(
-            [](void* arg)
-            {
-              result* r = static_cast<result*>(arg);
-              r->function_(r->this_);
-            }, this);
+        function_(this_);
       }
 
       void await_resume() const noexcept
@@ -441,8 +397,8 @@ public:
     return result{std::move(f), this};
   }
 
-  // Determine whether the awaitable thread is launching.
-  auto await_transform(detail::awaitable_thread_is_launching) noexcept
+  // Access the awaitable thread's has_context_switched_ flag.
+  auto await_transform(detail::awaitable_thread_has_context_switched) noexcept
   {
     struct result
     {
@@ -457,9 +413,9 @@ public:
       {
       }
 
-      bool await_resume() const noexcept
+      bool& await_resume() const noexcept
       {
-        return this_->is_launching();
+        return this_->attached_thread_->entry_point()->has_context_switched_;
       }
     };
 
@@ -473,6 +429,7 @@ public:
 
   awaitable_thread<Executor>* detach_thread() noexcept
   {
+    attached_thread_->entry_point()->has_context_switched_ = true;
     return std::exchange(attached_thread_, nullptr);
   }
 
@@ -493,25 +450,9 @@ public:
     caller_ = nullptr;
   }
 
-  struct resume_context
-  {
-    void (*after_suspend_fn_)(void*) = nullptr;
-    void *after_suspend_arg_ = nullptr;
-  };
-
   void resume()
   {
-    resume_context context;
-    resume_context_ = &context;
     coro_.resume();
-    if (context.after_suspend_fn_)
-      context.after_suspend_fn_(context.after_suspend_arg_);
-  }
-
-  void after_suspend(void (*fn)(void*), void* arg)
-  {
-    resume_context_->after_suspend_fn_ = fn;
-    resume_context_->after_suspend_arg_ = arg;
   }
 
   void destroy()
@@ -524,7 +465,6 @@ protected:
   awaitable_thread<Executor>* attached_thread_ = nullptr;
   awaitable_frame_base<Executor>* caller_ = nullptr;
   std::exception_ptr pending_exception_ = nullptr;
-  resume_context* resume_context_ = nullptr;
 };
 
 template <typename T, typename Executor>
@@ -544,14 +484,14 @@ public:
   ~awaitable_frame()
   {
     if (has_result_)
-      std::launder(static_cast<T*>(static_cast<void*>(result_)))->~T();
+      static_cast<T*>(static_cast<void*>(result_))->~T();
   }
 
   awaitable<T, Executor> get_return_object() noexcept
   {
     this->coro_ = coroutine_handle<awaitable_frame>::from_promise(*this);
     return awaitable<T, Executor>(this);
-  }
+  };
 
   template <typename U>
   void return_value(U&& u)
@@ -570,8 +510,7 @@ public:
   {
     this->caller_ = nullptr;
     this->rethrow_exception();
-    return std::move(*std::launder(
-          static_cast<T*>(static_cast<void*>(result_))));
+    return std::move(*static_cast<T*>(static_cast<void*>(result_)));
   }
 
 private:
@@ -588,7 +527,7 @@ public:
   {
     this->coro_ = coroutine_handle<awaitable_frame>::from_promise(*this);
     return awaitable<void, Executor>(this);
-  }
+  };
 
   void return_void()
   {
@@ -611,6 +550,7 @@ public:
   awaitable_frame()
     : top_of_stack_(0),
       has_executor_(false),
+      has_context_switched_(false),
       throw_if_cancelled_(true)
   {
   }
@@ -625,7 +565,7 @@ public:
   {
     this->coro_ = coroutine_handle<awaitable_frame>::from_promise(*this);
     return awaitable<awaitable_thread_entry_point, Executor>(this);
-  }
+  };
 
   void return_void()
   {
@@ -639,8 +579,6 @@ public:
 
 private:
   template <typename> friend class awaitable_frame_base;
-  template <typename, typename, typename>
-    friend class awaitable_async_op_handler;
   template <typename, typename> friend class awaitable_handler_base;
   template <typename> friend class awaitable_thread;
 
@@ -656,6 +594,7 @@ private:
   boost::asio::cancellation_slot parent_cancellation_slot_;
   boost::asio::cancellation_state cancellation_state_;
   bool has_executor_;
+  bool has_context_switched_;
   bool throw_if_cancelled_;
 };
 
@@ -724,21 +663,21 @@ public:
   }
 
   template <typename Filter>
-  void reset_cancellation_state(Filter&& filter)
+  void reset_cancellation_state(BOOST_ASIO_MOVE_ARG(Filter) filter)
   {
     bottom_of_stack_.frame_->cancellation_state_ =
       cancellation_state(bottom_of_stack_.frame_->parent_cancellation_slot_,
-        static_cast<Filter&&>(filter));
+        BOOST_ASIO_MOVE_CAST(Filter)(filter));
   }
 
   template <typename InFilter, typename OutFilter>
-  void reset_cancellation_state(InFilter&& in_filter,
-      OutFilter&& out_filter)
+  void reset_cancellation_state(BOOST_ASIO_MOVE_ARG(InFilter) in_filter,
+      BOOST_ASIO_MOVE_ARG(OutFilter) out_filter)
   {
     bottom_of_stack_.frame_->cancellation_state_ =
       cancellation_state(bottom_of_stack_.frame_->parent_cancellation_slot_,
-        static_cast<InFilter&&>(in_filter),
-        static_cast<OutFilter&&>(out_filter));
+        BOOST_ASIO_MOVE_CAST(InFilter)(in_filter),
+        BOOST_ASIO_MOVE_CAST(OutFilter)(out_filter));
   }
 
   bool throw_if_cancelled() const
@@ -760,7 +699,7 @@ public:
   void launch()
   {
     bottom_of_stack_.frame_->top_of_stack_->attach_thread(this);
-    bottom_of_stack_.frame_->launch(&awaitable_thread::do_pump, this);
+    pump();
   }
 
 protected:
@@ -782,290 +721,7 @@ protected:
     }
   }
 
-  static void do_pump(void* self)
-  {
-    static_cast<awaitable_thread*>(self)->pump();
-  }
-
   awaitable<awaitable_thread_entry_point, Executor> bottom_of_stack_;
-};
-
-template <typename Signature, typename Executor, typename = void>
-class awaitable_async_op_handler;
-
-template <typename R, typename Executor>
-class awaitable_async_op_handler<R(), Executor>
-  : public awaitable_thread<Executor>
-{
-public:
-  struct result_type {};
-
-  awaitable_async_op_handler(
-      awaitable_thread<Executor>* h, result_type&)
-    : awaitable_thread<Executor>(std::move(*h))
-  {
-  }
-
-  void operator()()
-  {
-    this->entry_point()->top_of_stack_->attach_thread(this);
-    this->entry_point()->top_of_stack_->clear_cancellation_slot();
-    this->pump();
-  }
-
-  static void resume(result_type&)
-  {
-  }
-};
-
-template <typename R, typename T, typename Executor>
-class awaitable_async_op_handler<R(T), Executor,
-    enable_if_t<!is_disposition<T>::value>>
-  : public awaitable_thread<Executor>
-{
-public:
-  typedef T* result_type;
-
-  awaitable_async_op_handler(
-      awaitable_thread<Executor>* h, result_type& result)
-    : awaitable_thread<Executor>(std::move(*h)),
-      result_(result)
-  {
-  }
-
-  void operator()(T result)
-  {
-    result_ = detail::addressof(result);
-    this->entry_point()->top_of_stack_->attach_thread(this);
-    this->entry_point()->top_of_stack_->clear_cancellation_slot();
-    this->pump();
-  }
-
-  static T resume(result_type& result)
-  {
-    return std::move(*result);
-  }
-
-private:
-  result_type& result_;
-};
-
-template <typename R, typename Disposition, typename Executor>
-class awaitable_async_op_handler<R(Disposition), Executor,
-    enable_if_t<is_disposition<Disposition>::value>>
-  : public awaitable_thread<Executor>
-{
-public:
-  typedef Disposition* result_type;
-
-  awaitable_async_op_handler(
-      awaitable_thread<Executor>* h, result_type& result)
-    : awaitable_thread<Executor>(std::move(*h)),
-      result_(result)
-  {
-  }
-
-  void operator()(Disposition d)
-  {
-    result_ = detail::addressof(d);
-    this->entry_point()->top_of_stack_->attach_thread(this);
-    this->entry_point()->top_of_stack_->clear_cancellation_slot();
-    this->pump();
-  }
-
-  static void resume(result_type& result)
-  {
-    if (*result != no_error)
-    {
-      Disposition d = std::exchange(*result, Disposition());
-      boost::asio::throw_exception(static_cast<Disposition&&>(d));
-    }
-  }
-
-private:
-  result_type& result_;
-};
-
-template <typename R, typename Disposition, typename T, typename Executor>
-class awaitable_async_op_handler<R(Disposition, T), Executor,
-    enable_if_t<is_disposition<Disposition>::value>>
-  : public awaitable_thread<Executor>
-{
-public:
-  struct result_type
-  {
-    Disposition* disposition_;
-    T* value_;
-  };
-
-  awaitable_async_op_handler(
-      awaitable_thread<Executor>* h, result_type& result)
-    : awaitable_thread<Executor>(std::move(*h)),
-      result_(result)
-  {
-  }
-
-  void operator()(Disposition d, T value)
-  {
-    result_.disposition_ = detail::addressof(d);
-    result_.value_ = detail::addressof(value);
-    this->entry_point()->top_of_stack_->attach_thread(this);
-    this->entry_point()->top_of_stack_->clear_cancellation_slot();
-    this->pump();
-  }
-
-  static T resume(result_type& result)
-  {
-    if (*result.disposition_ != no_error)
-    {
-      Disposition d = std::exchange(*result.disposition_, Disposition());
-      boost::asio::throw_exception(static_cast<Disposition&&>(d));
-    }
-    return std::move(*result.value_);
-  }
-
-private:
-  result_type& result_;
-};
-
-template <typename R, typename T, typename... Ts, typename Executor>
-class awaitable_async_op_handler<R(T, Ts...), Executor,
-    enable_if_t<!is_disposition<T>::value>>
-  : public awaitable_thread<Executor>
-{
-public:
-  typedef std::tuple<T, Ts...>* result_type;
-
-  awaitable_async_op_handler(
-      awaitable_thread<Executor>* h, result_type& result)
-    : awaitable_thread<Executor>(std::move(*h)),
-      result_(result)
-  {
-  }
-
-  template <typename... Args>
-  void operator()(Args&&... args)
-  {
-    std::tuple<T, Ts...> result(std::forward<Args>(args)...);
-    result_ = detail::addressof(result);
-    this->entry_point()->top_of_stack_->attach_thread(this);
-    this->entry_point()->top_of_stack_->clear_cancellation_slot();
-    this->pump();
-  }
-
-  static std::tuple<T, Ts...> resume(result_type& result)
-  {
-    return std::move(*result);
-  }
-
-private:
-  result_type& result_;
-};
-
-template <typename R, typename Disposition, typename... Ts, typename Executor>
-class awaitable_async_op_handler<R(Disposition, Ts...), Executor,
-    enable_if_t<is_disposition<Disposition>::value>>
-  : public awaitable_thread<Executor>
-{
-public:
-  struct result_type
-  {
-    Disposition* disposition_;
-    std::tuple<Ts...>* value_;
-  };
-
-  awaitable_async_op_handler(
-      awaitable_thread<Executor>* h, result_type& result)
-    : awaitable_thread<Executor>(std::move(*h)),
-      result_(result)
-  {
-  }
-
-  template <typename... Args>
-  void operator()(Disposition d, Args&&... args)
-  {
-    result_.disposition_ = detail::addressof(d);
-    std::tuple<Ts...> value(std::forward<Args>(args)...);
-    result_.value_ = detail::addressof(value);
-    this->entry_point()->top_of_stack_->attach_thread(this);
-    this->entry_point()->top_of_stack_->clear_cancellation_slot();
-    this->pump();
-  }
-
-  static std::tuple<Ts...> resume(result_type& result)
-  {
-    if (*result.disposition_ != no_error)
-    {
-      Disposition d = std::exchange(*result.disposition_, Disposition());
-      boost::asio::throw_exception(static_cast<Disposition&&>(d));
-    }
-    return std::move(*result.value_);
-  }
-
-private:
-  result_type& result_;
-};
-
-template <typename Signature, typename Op, typename Executor>
-class awaitable_async_op
-{
-public:
-  typedef awaitable_async_op_handler<Signature, Executor> handler_type;
-
-  awaitable_async_op(Op&& o, awaitable_frame_base<Executor>* frame
-#if defined(BOOST_ASIO_ENABLE_HANDLER_TRACKING)
-# if defined(BOOST_ASIO_HAS_SOURCE_LOCATION)
-      , const detail::source_location& location
-# endif // defined(BOOST_ASIO_HAS_SOURCE_LOCATION)
-#endif // defined(BOOST_ASIO_ENABLE_HANDLER_TRACKING)
-    )
-    : op_(std::forward<Op>(o)),
-      frame_(frame),
-      result_()
-#if defined(BOOST_ASIO_ENABLE_HANDLER_TRACKING)
-# if defined(BOOST_ASIO_HAS_SOURCE_LOCATION)
-    , location_(location)
-# endif // defined(BOOST_ASIO_HAS_SOURCE_LOCATION)
-#endif // defined(BOOST_ASIO_ENABLE_HANDLER_TRACKING)
-  {
-  }
-
-  bool await_ready() const noexcept
-  {
-    return false;
-  }
-
-  void await_suspend(coroutine_handle<void>)
-  {
-    frame_->after_suspend(
-        [](void* arg)
-        {
-          awaitable_async_op* self = static_cast<awaitable_async_op*>(arg);
-#if defined(BOOST_ASIO_ENABLE_HANDLER_TRACKING)
-# if defined(BOOST_ASIO_HAS_SOURCE_LOCATION)
-          BOOST_ASIO_HANDLER_LOCATION((self->location_.file_name(),
-              self->location_.line(), self->location_.function_name()));
-# endif // defined(BOOST_ASIO_HAS_SOURCE_LOCATION)
-#endif // defined(BOOST_ASIO_ENABLE_HANDLER_TRACKING)
-          std::forward<Op&&>(self->op_)(
-              handler_type(self->frame_->detach_thread(), self->result_));
-        }, this);
-  }
-
-  auto await_resume()
-  {
-    return handler_type::resume(result_);
-  }
-
-private:
-  Op&& op_;
-  awaitable_frame_base<Executor>* frame_;
-  typename handler_type::result_type result_;
-#if defined(BOOST_ASIO_ENABLE_HANDLER_TRACKING)
-# if defined(BOOST_ASIO_HAS_SOURCE_LOCATION)
-  detail::source_location location_;
-# endif // defined(BOOST_ASIO_HAS_SOURCE_LOCATION)
-#endif // defined(BOOST_ASIO_ENABLE_HANDLER_TRACKING)
 };
 
 } // namespace detail
